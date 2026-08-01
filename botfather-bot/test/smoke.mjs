@@ -40,6 +40,12 @@ const mockServer = createServer(async (request, response) => {
         ? 'на картинке красный цветок крупным планом'
       : prompt.includes('Это только превью большого Telegram-видео')
         ? 'виден человек в очках перед доской'
+      : prompt.includes('Сообщение пользователя: сегодня добавил туда систему уровней') && prompt.includes('делаю игру на Python про космос') && /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] пользователь/.test(prompt)
+        ? 'помню, ты продолжаешь игру на Python про космос — теперь добавил систему уровней'
+      : prompt.includes('Сообщение пользователя: я уже давно только заставляю себя заниматься Python') && prompt.includes('Не подбадривай автоматически')
+        ? 'если ты давно заставляешь себя и это не ведёт к твоей цели — может, не делай эту хуйню, она тебе не нужна'
+      : prompt.includes('Сообщение пользователя: я делаю игру на Python про космос')
+        ? 'запомнила: ты делаешь игру на Python про космос'
       : prompt.includes('Период: последние 7 дней')
         ? 'вот тебе короткая сводка новостей за неделю'
         : prompt.includes('проверка тавтологии')
@@ -106,7 +112,7 @@ try {
 
   const health = await fetch(`http://127.0.0.1:${appPort}/healthz`);
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), { ok: true, service: 'kcuni-bot', version: '2026-07-23-suicide-memory-reset-1' });
+  assert.deepEqual(await health.json(), { ok: true, service: 'kcuni-bot', version: '2026-08-01-strong-memory-time-1' });
 
   const unauthorized = await fetch(`http://127.0.0.1:${appPort}/telegram/webhook`, { method: 'POST', body: '{}' });
   assert.equal(unauthorized.status, 401);
@@ -130,19 +136,13 @@ try {
   await waitForMessageContaining('команды Kcuni', 5000);
 
   await postUpdate({ text: '/status@kcuni_smoke_bot' });
-  await waitForMessageContaining('Kcuni 2026-07-23-suicide-memory-reset-1', 5000);
+  await waitForMessageContaining('Kcuni 2026-08-01-strong-memory-time-1', 5000);
 
   await postUpdate({ text: '/unknown_command@kcuni_smoke_bot' });
   await waitForMessageContaining('не знаю такую команду', 5000);
 
   await postUpdate({ text: 'я живу в Минске и люблю космос' });
   await waitForMessageContaining('продолжаю без приветствия', 5000);
-
-  await postUpdate({ text: 'не отвечай так' });
-  await waitForMessageContaining('эту формулировку', 5000);
-
-  await postUpdate({ text: '/feedback' });
-  await waitForMessageContaining('не использовать: 1', 5000);
 
   await postUpdate({ text: 'напиши мне через 1 минуту' });
   await waitForMessageContaining('поставила таймер', 5000);
@@ -155,6 +155,9 @@ try {
   await postUpdate({ text: 'напиши мне в 0.50' });
   await waitForMessageContaining('в 00:50', 5000);
 
+  await postUpdate({ text: 'напиши мне в 5, я тогда буду свободен' });
+  await waitForMessageContaining('«в 5» поняла как 17:00', 5000);
+
   await postUpdate({ text: '/reminders' });
   await waitForMessageContaining('активные напоминания', 5000);
 
@@ -163,6 +166,23 @@ try {
 
   await postUpdate({ text: '/proactive now' });
   await waitForMessageContaining('https://example.com/science', 15000);
+
+  const firstContextMessageCount = sentMessages().length;
+  await postUpdate({ text: 'я делаю игру на Python про космос' });
+  await waitFor(() => sentMessages().slice(firstContextMessageCount).some((text) => text.includes('игру на Python про космос')), 5000);
+  const continuedContextMessageCount = sentMessages().length;
+  await postUpdate({ text: 'сегодня добавил туда систему уровней' });
+  await waitFor(() => sentMessages().slice(continuedContextMessageCount).some((text) => text.includes('продолжаешь игру на Python')), 5000);
+
+  const honestAdviceMessageCount = sentMessages().length;
+  await postUpdate({ text: 'я уже давно только заставляю себя заниматься Python и не понимаю, зачем' });
+  await waitFor(() => sentMessages().slice(honestAdviceMessageCount).some((text) => text.includes('может, не делай эту хуйню')), 5000);
+
+  await postUpdate({ text: 'не отвечай так' });
+  await waitForMessageContaining('эту формулировку', 5000);
+
+  await postUpdate({ text: '/feedback' });
+  await waitForMessageContaining('не использовать: 1', 5000);
 
   await postUpdate({ text: 'ты дура' });
   await waitForMessageContaining('иди нахуй', 5000);
@@ -241,6 +261,7 @@ try {
 
   await postUpdate({ text: '/memory' });
   await waitForMessageContaining('Минск', 5000);
+  await waitForMessageContaining('Беларусь', 5000);
 
   await postUpdate({ text: 'поздоровайся со мной' });
   await waitForMessageContaining('зачем ещё раз здороваться', 5000);

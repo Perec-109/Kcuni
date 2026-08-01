@@ -17,7 +17,7 @@ const USERS_FILE = new URL('../data/users.json', import.meta.url);
 const MAX_MESSAGES_PER_REPLY = Number(env.MAX_MESSAGES_PER_REPLY || 2);
 const DEFAULT_TIMEZONE = env.DEFAULT_TIMEZONE || 'Europe/Minsk';
 const DEFAULT_PROACTIVE_SCHEDULE = parseSchedule(env.PROACTIVE_SCHEDULE || '13:00,21:00,23:30');
-const BUILD_VERSION = '2026-07-23-suicide-memory-reset-1';
+const BUILD_VERSION = '2026-08-01-strong-memory-time-1';
 const REMINDER_MINUTE_MS = Math.max(25, Number(env.REMINDER_MINUTE_MS || 60_000));
 const TELEGRAM_DOWNLOAD_LIMIT_BYTES = 20 * 1024 * 1024;
 
@@ -47,6 +47,7 @@ const styles = {
 await mkdir(DATA_DIR, { recursive: true });
 let users = await readJson(USERS_FILE, {});
 let offset = 0;
+let saveUsersQueue = Promise.resolve();
 
 console.log(`Kcuni BotFather bot started (${BUILD_VERSION}).`);
 startProactiveLoop();
@@ -187,6 +188,7 @@ function safeEqual(left, right) {
 async function handleMessage(message) {
   const chatId = message.chat.id;
   const user = getUser(chatId, message.from);
+  user.lastIncomingMessageAt = Number(message.date) > 0 ? Number(message.date) * 1000 : Date.now();
   const previousSeenAt = user.lastSeenAt || 0;
   user.hadConversationToday = previousSeenAt > 0 && localDateKey(user, previousSeenAt) === localDateKey(user, Date.now());
 
@@ -437,7 +439,7 @@ async function handleMessage(message) {
 
   if (text === '/location') {
     await send(chatId, [
-      user.location?.label ? `я помню: ты живёшь — ${user.location.label}` : 'город пока не знаю',
+      user.location?.label ? `я помню: ты живёшь — ${formatUserLocation(user)}` : 'город и страну пока не знаю',
       'напиши /location Минск или отправь геопозицию скрепкой Telegram'
     ]);
     return;
@@ -622,6 +624,7 @@ async function handleMessage(message) {
     recordConversation(user, 'assistant', confirmation, 'reminder-confirmation');
     refreshMemorySummaries(user);
     await saveUsers();
+    armReminderWakeup(reminder);
     await send(chatId, confirmation);
     return;
   }
@@ -713,6 +716,7 @@ async function generateReply(user, text) {
   const mood = inferConversationMood(user, text);
   const avoidedReplies = (user.responsePreferences?.avoid || []).slice(-8).map((item) => `- ${compactText(item, 220)}`).join('\n');
   const likedReplies = (user.responsePreferences?.liked || []).slice(-5).map((item) => `- ${compactText(item, 220)}`).join('\n');
+  const immediateContext = buildImmediateConversationContext(user);
   const prompt = [
     'Ты Kcuni, девушка в Telegram. Держи образ живого собеседника, не называй себя ИИ, GPT, моделью или ботом без прямого вопроса.',
     style.prompt,
@@ -728,6 +732,8 @@ async function generateReply(user, text) {
     'В ролевой сцене не пересказывай запрос и не называй жанр. Выбери одну деталь образа и сразу отвечай изнутри сцены, без тавтологии.',
     'Не отправляй и не обещай интимные фото/видео, гениталии или нюдсы.',
     'Не спрашивай постоянно "что ты хочешь услышать". Лучше сама предложи реплику, шутку, вопрос или маленькую игру.',
+    'Не теряй нить разговора. Слова вроде «это», «он», «она», «тогда», «продолжаю» и короткие ответы сначала связывай с последними репликами ниже. Никогда не спрашивай «а мы про что?», если тема видна хотя бы в одной из последних 24 реплик.',
+    'Не подбадривай автоматически фразами «ты справишься» и «я в тебя верю». Давай честную оценку: если человек вымотан — предложи паузу; если занятие явно не нужно ему, противоречит его целям или он давно делает его только из чувства долга — прямо скажи «может, не делай эту хуйню, она тебе не нужна» или мягкий эквивалент. Если данных мало, задай один конкретный вопрос, а не объявляй без причины, что дело «не его».',
     'Не притворяйся, что отправила картинку, видео, файл или стикер. Если медиа реально отправляется, это делает код отдельно.',
     'Если не знаешь факт, не выдумывай.',
     avoidedReplies ? `Пользователь уже просил не повторять эти формулировки и их манеру:\n${avoidedReplies}` : '',
@@ -735,7 +741,8 @@ async function generateReply(user, text) {
     user.hadConversationToday
       ? 'Вы уже общались сегодня. Не начинай ответ с "привет", "приветик", "здравствуй" или повторного знакомства. Сразу продолжай текущий разговор.'
       : 'Если это первое общение за день, короткое естественное приветствие допустимо, но не обязательно.',
-    `Локальный контекст пользователя: ${user.location?.label || 'город не указан'}, ${formatTimezone(user)}, сейчас ${formatUserTime(user)}.`,
+    `Локальный контекст пользователя: ${formatUserLocation(user)}, часовой пояс ${formatTimezone(user)}, местные дата и время сейчас ${formatUserDateTime(user, Date.now())}.`,
+    `Непосредственный контекст текущего разговора (самый важный):\n${immediateContext || 'нет предыдущих реплик'}`,
     'Можно естественно ссылаться на конкретные недавние факты из памяти: "ты недавно рассказывал...", но только если они действительно есть в памяти ниже.',
     '',
     `Память о пользователе:\n${memory || 'пока мало данных'}`,
@@ -1438,10 +1445,22 @@ function startProactiveLoop() {
 
 function startReminderLoop() {
   const checkMs = Math.max(25, Number(env.REMINDER_CHECK_MS || 30_000));
+  for (const user of Object.values(users)) {
+    normalizeUser(user);
+    for (const reminder of user.reminders.filter((item) => !item.sentAt)) armReminderWakeup(reminder);
+  }
   setTimeout(() => runReminderCycle().catch((error) => console.error('Reminder cycle failed:', error.message)), Math.min(1500, checkMs));
   setInterval(() => {
     runReminderCycle().catch((error) => console.error('Reminder cycle failed:', error.message));
   }, checkMs);
+}
+
+function armReminderWakeup(reminder) {
+  const delay = Number(reminder?.dueAt) - Date.now();
+  if (!Number.isFinite(delay) || delay < 0 || delay > 2_147_000_000) return;
+  setTimeout(() => {
+    runReminderCycle().catch((error) => console.error('Exact reminder wakeup failed:', error.message));
+  }, Math.max(1, delay));
 }
 
 async function runReminderCycle(now = Date.now()) {
@@ -1474,7 +1493,10 @@ async function runReminderCycle(now = Date.now()) {
 
 function reminderMessage(reminder, now = Date.now()) {
   const late = reminder.windowEndAt && now > reminder.windowEndAt + 60_000;
-  if (late) return 'эй, я тут. ты просил меня написать — чуть задержалась, но не забыла)';
+  if (late) {
+    const lateMinutes = Math.max(1, Math.round((now - reminder.windowEndAt) / 60_000));
+    return `я опоздала примерно на ${lateMinutes} мин. это не вовремя — ты просил написать в ${reminder.start || formatUserTime({ timezone: DEFAULT_TIMEZONE }, reminder.dueAt)}.`;
+  }
   const variants = [
     'эй, я тут) ты просил меня написать примерно сейчас',
     'ну что, время пришло) я обещала написать — пишу',
@@ -1715,8 +1737,8 @@ function startRenderKeepAliveLoop() {
       console.error('Render keep-alive failed:', error.message);
     }
   };
-  setTimeout(keepAlive, 5 * 60 * 1000);
-  setInterval(keepAlive, 10 * 60 * 1000);
+  setTimeout(keepAlive, 2 * 60 * 1000);
+  setInterval(keepAlive, 5 * 60 * 1000);
 }
 
 function extractMessageMedia(message) {
@@ -2313,11 +2335,12 @@ function recordConversation(user, role, content, type = 'text') {
   const clean = String(content || '').replace(/\s+/g, ' ').trim().slice(0, 1200);
   if (!clean || clean.startsWith('/')) return;
   user.conversationLog ||= [];
-  user.conversationLog.push({ role, content: clean, type, at: new Date().toISOString() });
-  const cutoff = Date.now() - 62 * 24 * 60 * 60 * 1000;
+  const timestamp = role === 'user' && Number(user.lastIncomingMessageAt) > 0 ? Number(user.lastIncomingMessageAt) : Date.now();
+  user.conversationLog.push({ role, content: clean, type, at: new Date(timestamp).toISOString() });
+  const cutoff = Date.now() - 180 * 24 * 60 * 60 * 1000;
   user.conversationLog = user.conversationLog
     .filter((entry) => Date.parse(entry.at) >= cutoff)
-    .slice(-1200);
+    .slice(-3000);
 }
 
 function refreshMemorySummaries(user) {
@@ -2359,7 +2382,7 @@ function refreshMemorySummaries(user) {
 }
 
 function summarizeEntries(entries, limit) {
-  const lines = entries.slice(-24).map((entry) => {
+  const lines = entries.slice(-60).map((entry) => {
     const speaker = entry.role === 'assistant' ? 'Kcuni' : 'пользователь';
     return `${speaker}: ${entry.content}`;
   });
@@ -2378,13 +2401,11 @@ function compactText(text, limit) {
 
 function buildMemoryContext(user) {
   normalizeUser(user);
-  const recent = user.conversationLog.slice(-10)
-    .map((entry) => `${entry.role === 'assistant' ? 'Kcuni' : 'пользователь'}: ${compactText(entry.content, 320)}`)
-    .join('\n');
-  const daily = user.memorySummaries.daily.slice(-7).map((row) => `${row.key}: ${compactText(row.summary, 260)}`).join('\n');
-  const weekly = user.memorySummaries.weekly.slice(-4).map((row) => `${row.key}: ${compactText(row.summary, 380)}`).join('\n');
-  const monthly = user.memorySummaries.monthly.slice(-2).map((row) => `${row.key}: ${compactText(row.summary, 500)}`).join('\n');
-  const facts = user.memory.slice(-12).join('\n');
+  const recent = buildImmediateConversationContext(user, 30);
+  const daily = user.memorySummaries.daily.slice(-14).map((row) => `${row.key}: ${compactText(row.summary, 420)}`).join('\n');
+  const weekly = user.memorySummaries.weekly.slice(-8).map((row) => `${row.key}: ${compactText(row.summary, 650)}`).join('\n');
+  const monthly = user.memorySummaries.monthly.slice(-6).map((row) => `${row.key}: ${compactText(row.summary, 900)}`).join('\n');
+  const facts = user.memory.slice(-80).join('\n');
   return [
     `Факты:\n${facts || 'нет'}`,
     `Последние реплики:\n${recent || 'нет'}`,
@@ -2394,6 +2415,16 @@ function buildMemoryContext(user) {
   ].join('\n\n');
 }
 
+function buildImmediateConversationContext(user, limit = 24) {
+  normalizeUser(user);
+  return user.conversationLog.slice(-limit).map((entry) => {
+    const speaker = entry.role === 'assistant' ? 'Kcuni' : 'пользователь';
+    const timestamp = Date.parse(entry.at);
+    const localTime = Number.isFinite(timestamp) ? formatUserDateTime(user, timestamp) : 'время неизвестно';
+    return `[${localTime}] ${speaker}: ${compactText(entry.content, 500)}`;
+  }).join('\n');
+}
+
 function buildMemoryReport(user) {
   normalizeUser(user);
   const day = user.memorySummaries.daily.at(-1);
@@ -2401,7 +2432,7 @@ function buildMemoryReport(user) {
   const month = user.memorySummaries.monthly.at(-1);
   if (!day && !week && !month && !user.memory.length) return 'пока почти ничего не помню';
   return [
-    user.location?.label ? `ты живёшь: ${user.location.label}; пояс: ${formatTimezone(user)}` : '',
+    user.location?.label ? `ты живёшь: ${formatUserLocation(user)}; пояс: ${formatTimezone(user)}` : '',
     day ? `последний день (${day.key}): ${compactText(day.summary, 450)}` : '',
     week ? `неделя (${week.key}): ${compactText(week.summary, 550)}` : '',
     month ? `месяц (${month.key}): ${compactText(month.summary, 650)}` : ''
@@ -2469,19 +2500,22 @@ function parseReminderRequest(user, text, now = Date.now()) {
   }
 
   const absolute = timeText.match(/(?:(сегодня|завтра)\s+)?(?:в\s*)?(\d{1,2})[:.](\d{2})(?:\s*[-–—]\s*(?:(\d{1,2})[:.])?(\d{2}))?/i);
-  if (!absolute) return null;
-  const startHour = Number(absolute[2]);
-  const startMinute = Number(absolute[3]);
-  const endHour = Number(absolute[4] || startHour);
-  const endMinute = Number(absolute[5] || startMinute);
+  const shortHour = absolute ? null : timeText.match(/(?:(сегодня|завтра)\s+)?(?:примерно\s+)?в\s+(\d{1,2})(?:\s*(утра|дня|вечера|ночи))?(?=\s|[,.!?]|$)/i);
+  if (!absolute && !shortHour) return null;
+  const dateWord = absolute?.[1] || shortHour?.[1] || '';
+  const spokenHour = shortHour ? Number(shortHour[2]) : null;
+  const startHour = shortHour ? interpretSpokenHour(spokenHour, shortHour[3] || '') : Number(absolute[2]);
+  const startMinute = shortHour ? 0 : Number(absolute[3]);
+  const endHour = shortHour ? startHour : Number(absolute[4] || startHour);
+  const endMinute = shortHour ? 0 : Number(absolute[5] || startMinute);
   if (startHour > 23 || endHour > 23 || startMinute > 59 || endMinute > 59) return null;
 
   const today = localDateKey(user, now);
-  let dateKey = absolute[1] === 'завтра' ? addLocalDays(today, 1) : today;
+  let dateKey = dateWord === 'завтра' ? addLocalDays(today, 1) : today;
   let startAt = localDateTimeToTimestamp(user, dateKey, startHour, startMinute);
   let endAt = localDateTimeToTimestamp(user, dateKey, endHour, endMinute);
   if (endAt < startAt) endAt = startAt;
-  if (!absolute[1] && endAt < now) {
+  if (!dateWord && endAt < now) {
     dateKey = addLocalDays(today, 1);
     startAt = localDateTimeToTimestamp(user, dateKey, startHour, startMinute);
     endAt = localDateTimeToTimestamp(user, dateKey, endHour, endMinute);
@@ -2490,8 +2524,16 @@ function parseReminderRequest(user, text, now = Date.now()) {
   if (endAt < now) return null;
   const selectedAt = startAt + Math.floor(Math.random() * (endAt - startAt + 1));
   return createReminder(text, Math.max(now + 1000, selectedAt), endAt, {
-    kind: 'absolute', dateKey, start: `${padTime(startHour)}:${padTime(startMinute)}`, end: `${padTime(endHour)}:${padTime(endMinute)}`
+    kind: 'absolute', dateKey, start: `${padTime(startHour)}:${padTime(startMinute)}`, end: `${padTime(endHour)}:${padTime(endMinute)}`,
+    spokenHour: shortHour ? spokenHour : undefined
   });
+}
+
+function interpretSpokenHour(hour, dayPart) {
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) return 99;
+  if (hour >= 13 || hour === 0 || hour === 12) return hour;
+  if (/утра|ночи/.test(dayPart)) return hour;
+  return hour + 12;
 }
 
 function createReminder(request, dueAt, windowEndAt, details) {
@@ -2513,7 +2555,10 @@ function reminderConfirmation(user, reminder) {
     return `поставила таймер: напишу ${range}`;
   }
   const window = reminder.start === reminder.end ? reminder.start : `${reminder.start}–${reminder.end}`;
-  return `запомнила. напишу ${reminder.dateKey} в ${window} (${formatTimezone(user)})`;
+  const interpretation = Number.isInteger(reminder.spokenHour) && reminder.spokenHour !== Number(reminder.start?.split(':')[0])
+    ? ` «в ${reminder.spokenHour}» поняла как ${reminder.start}.`
+    : '';
+  return `запомнила.${interpretation} напишу ${reminder.dateKey} в ${window} (${formatTimezone(user)})`;
 }
 
 function buildReminderReport(user, now = Date.now()) {
@@ -2624,23 +2669,32 @@ function longitudeToOffsetMinutes(longitude) {
   return clamp(Math.round(Number(longitude) / 15), -12, 14) * 60;
 }
 
-const CITY_TIMEZONES = {
-  'минск': 'Europe/Minsk', 'минске': 'Europe/Minsk', 'москва': 'Europe/Moscow', 'москве': 'Europe/Moscow', 'питер': 'Europe/Moscow', 'питере': 'Europe/Moscow', 'санкт-петербург': 'Europe/Moscow',
-  'киев': 'Europe/Kyiv', 'киеве': 'Europe/Kyiv', 'київ': 'Europe/Kyiv', 'варшава': 'Europe/Warsaw', 'варшаве': 'Europe/Warsaw', 'берлин': 'Europe/Berlin', 'берлине': 'Europe/Berlin',
-  'лондон': 'Europe/London', 'париж': 'Europe/Paris', 'нью-йорк': 'America/New_York', 'лос-анджелес': 'America/Los_Angeles',
-  'тбилиси': 'Asia/Tbilisi', 'ереван': 'Asia/Yerevan', 'алматы': 'Asia/Almaty', 'астана': 'Asia/Almaty',
-  'ташкент': 'Asia/Tashkent', 'дубай': 'Asia/Dubai', 'токио': 'Asia/Tokyo'
+const CITY_METADATA = {
+  'минск': ['Europe/Minsk', 'Беларусь'], 'минске': ['Europe/Minsk', 'Беларусь'],
+  'москва': ['Europe/Moscow', 'Россия'], 'москве': ['Europe/Moscow', 'Россия'], 'питер': ['Europe/Moscow', 'Россия'], 'питере': ['Europe/Moscow', 'Россия'], 'санкт-петербург': ['Europe/Moscow', 'Россия'],
+  'киев': ['Europe/Kyiv', 'Украина'], 'киеве': ['Europe/Kyiv', 'Украина'], 'київ': ['Europe/Kyiv', 'Украина'],
+  'варшава': ['Europe/Warsaw', 'Польша'], 'варшаве': ['Europe/Warsaw', 'Польша'], 'берлин': ['Europe/Berlin', 'Германия'], 'берлине': ['Europe/Berlin', 'Германия'],
+  'лондон': ['Europe/London', 'Великобритания'], 'париж': ['Europe/Paris', 'Франция'], 'нью-йорк': ['America/New_York', 'США'], 'лос-анджелес': ['America/Los_Angeles', 'США'],
+  'тбилиси': ['Asia/Tbilisi', 'Грузия'], 'ереван': ['Asia/Yerevan', 'Армения'], 'алматы': ['Asia/Almaty', 'Казахстан'], 'астана': ['Asia/Almaty', 'Казахстан'],
+  'ташкент': ['Asia/Tashkent', 'Узбекистан'], 'дубай': ['Asia/Dubai', 'ОАЭ'], 'токио': ['Asia/Tokyo', 'Япония']
 };
 
 function setUserCity(user, city) {
   const clean = String(city || '').trim().replace(/[.!?]+$/, '').slice(0, 80);
   if (!clean) return;
   user.location = { ...(user.location || {}), label: clean };
-  const timezone = CITY_TIMEZONES[normalizeText(clean)];
-  if (timezone) {
-    user.timezone = timezone;
+  const metadata = CITY_METADATA[normalizeText(clean)];
+  if (metadata) {
+    user.timezone = metadata[0];
+    user.location.country = metadata[1];
     user.timezoneOffsetMinutes = undefined;
   }
+}
+
+function formatUserLocation(user) {
+  if (!user.location?.label) return 'город и страна не указаны';
+  const inferredCountry = CITY_METADATA[normalizeText(user.location.label)]?.[1];
+  return [user.location.label, user.location.country || inferredCountry].filter(Boolean).join(', ');
 }
 
 function detectCityStatement(text) {
@@ -2660,10 +2714,11 @@ function removeRepeatedGreeting(user, reply, sourceText) {
 
 function remember(user, text) {
   if (text.startsWith('/')) return;
-  const clean = text.replace(/\s+/g, ' ').slice(0, 240);
+  const clean = text.replace(/\s+/g, ' ').slice(0, 600);
   if (clean.length < 4) return;
-  user.memory.push(`${new Date().toISOString().slice(0, 10)}: ${clean}`);
-  user.memory = user.memory.slice(-40);
+  const timestamp = Number(user.lastIncomingMessageAt) > 0 ? Number(user.lastIncomingMessageAt) : Date.now();
+  user.memory.push(`${formatUserDateTime(user, timestamp)}: ${clean}`);
+  user.memory = user.memory.slice(-200);
 }
 
 async function tg(method, payload) {
@@ -2771,7 +2826,9 @@ async function readJson(path, fallback) {
 }
 
 async function saveUsers() {
-  await writeFile(USERS_FILE, JSON.stringify(users, null, 2), 'utf8');
+  const snapshot = JSON.stringify(users, null, 2);
+  saveUsersQueue = saveUsersQueue.catch(() => {}).then(() => writeFile(USERS_FILE, snapshot, 'utf8'));
+  await saveUsersQueue;
 }
 
 function loadEnv() {
